@@ -98,8 +98,8 @@ def _split_ticks(
     return res
 
 
-def _drum_instrument_set_xml() -> str:
-    """Minimal standard GM Drumkit InstrumentSet for GP7/8 & TuxGuitar."""
+def _drum_instrument_set_xml(pitches: set[int]) -> tuple[str, dict[int, int]]:
+    """Return the GPIF kit and its zero-based articulation index for each MIDI pitch."""
     items = [
         ("Kick", "kick", 0, 36, "noteheadBlack"),
         ("Snare", "snare", 3, 38, "noteheadBlack"),
@@ -116,11 +116,17 @@ def _drum_instrument_set_xml() -> str:
         ("Crash 1", "cymbal", -2, 49, "noteheadXBlack"),
         ("Crash 2", "cymbal", -3, 57, "noteheadXBlack"),
         ("Ride 1", "cymbal", 0, 51, "noteheadXBlack"),
-        ("Ride Bell", "cymbal", 0, 53, "noteheadDiamondBlack"),
+        ("Ride Bell", "cymbal", 0, 53, "noteheadDiamondBlackWide"),
         ("China", "cymbal", -2, 52, "noteheadXBlack"),
     ]
+    # Imported scores can use percussion outside the built-in kit.
+    for pitch in sorted(pitches - {item[3] for item in items}):
+        items.append((f"Percussion {pitch}", "percussion", 3, pitch, "noteheadBlack"))
+
     elem_xmls = []
+    indices = {}
     for name, etype, line, midi_n, nh in items:
+        indices[midi_n] = len(elem_xmls)
         elem_xmls.append(
             f"""<Element>
 <Name>{name}</Name>
@@ -140,11 +146,12 @@ def _drum_instrument_set_xml() -> str:
 </Articulations>
 </Element>"""
         )
-    return (
+    xml = (
         "<InstrumentSet><Name>Drums</Name><Type>drumKit</Type><LineCount>5</LineCount><Elements>"
         + "\n".join(elem_xmls)
         + "</Elements></InstrumentSet>"
     )
+    return xml, indices
 
 
 def _pitched_instrument_set_xml(role: str, midi_program: int = 0) -> str:
@@ -188,7 +195,7 @@ def _pitched_instrument_set_xml(role: str, midi_program: int = 0) -> str:
 </InstrumentSet>"""
 
 
-def _build_track_xml(t_idx: int, ts: TrackScore, primary_ch: int, secondary_ch: int) -> str:
+def _build_track_xml(t_idx: int, ts: TrackScore, primary_ch: int, secondary_ch: int, drum_set_xml: str) -> str:
     safe_name = escape(ts.name)
     short_map = {
         "lead_guitar": "ld.gt.",
@@ -225,7 +232,7 @@ def _build_track_xml(t_idx: int, ts: TrackScore, primary_ch: int, secondary_ch: 
         inst_label = "Undefined"
         playing_style = "Default"
         transpose_oct = 0
-        inst_set_xml = _drum_instrument_set_xml()
+        inst_set_xml = drum_set_xml
         sound_path = "Drums/Drums/Drumkit"
         bitset = "000000"
     elif ts.role == "bass":
@@ -423,6 +430,9 @@ def write_band_gp(
 
     # Build Tracks XML
     tracks_xml: list[str] = []
+    drum_set_xml, drum_indices = _drum_instrument_set_xml(
+        {n.pitch for ts in band_score.tracks if ts.is_percussion for n in ts.notes}
+    )
     next_ch = 0
     for t_idx, ts in enumerate(band_score.tracks):
         if ts.is_percussion:
@@ -436,7 +446,7 @@ def write_band_gp(
             if next_ch >= 16:
                 next_ch = 14
                 s_ch = 15
-        tracks_xml.append(_build_track_xml(t_idx, ts, p_ch, s_ch))
+        tracks_xml.append(_build_track_xml(t_idx, ts, p_ch, s_ch, drum_set_xml))
 
     # Index notes per track & bar
     track_bar_notes: list[dict[int, list[NoteEvent]]] = []
@@ -573,7 +583,7 @@ def write_band_gp(
         props_str = "\n".join(props)
         notes_xml.append(
             f"""<Note id="{nid}">
-<InstrumentArticulation>0</InstrumentArticulation>
+<InstrumentArticulation>{drum_indices[ev.pitch] if ts.is_percussion else 0}</InstrumentArticulation>
 {extra_str}
 <Properties>
 {props_str}

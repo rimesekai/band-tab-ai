@@ -131,6 +131,32 @@ def test_native_gp_writer_utf8_and_full_band(tmp_path: Path) -> None:
     assert info["notes"] >= 10
 
 
+def test_gp_drum_articulations_select_the_requested_midi_notes(tmp_path: Path) -> None:
+    import xml.etree.ElementTree as ET
+    import zipfile
+
+    # Include simultaneous hits and a GM instrument outside the default kit.
+    hits = [(0, 36), (0, 42), (1, 38), (2, 53), (3, 81)]
+    drums = TrackScore(
+        name="Drums", role="drums", midi_program=0, is_percussion=True, tuning=[],
+        notes=[
+            NoteEvent(start_sec=b / 2, end_sec=b / 2 + 0.25, bar=1, beat_pos=b, duration_beats=0.5, pitch=p)
+            for b, p in hits
+        ],
+    )
+    score = BandScore(title="Drums", source_audio="test.wav", grid=_make_sample_grid(), tracks=[drums])
+    with zipfile.ZipFile(write_band_gp(score, tmp_path / "drums.gp")) as archive:
+        root = ET.fromstring(archive.read("Content/score.gpif"))
+    kit = [int(el.text) for el in root.findall("./Tracks/Track/InstrumentSet//OutputMidiNumber")]
+    notes = root.findall("./Notes/Note")
+    assert len(notes) == len(hits)
+    for note, (_, pitch) in zip(notes, hits, strict=True):
+        assert int(note.findtext("./Properties/Property[@name='Midi']/Number")) == pitch
+        index = int(note.findtext("InstrumentArticulation"))
+        assert 0 <= index < len(kit)
+        assert kit[index] == pitch
+
+
 def test_fretboard_hard_playability_guard_rejects_impossible_stretches() -> None:
     """Verify fretboard solver enforces max_span <= 4f even when fed an impossible chord (e.g. F2 + B5)."""
     impossible_chord = TrackScore(
