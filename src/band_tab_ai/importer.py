@@ -78,7 +78,8 @@ def _build_uniform_grid(
     bar_num = 1
     max_bars = max(1, min(600, int(np.ceil(total_sec / max(0.5, (ts_num * (4.0 / ts_den)) * (60.0 / bpm)))) + 1))
 
-    while cur_t < total_sec + 0.01 or bar_num <= len(bar_signatures):
+    # GP and MusicXML supply every measure. Only MIDI needs a time-based cutoff.
+    while bar_num <= len(bar_signatures) or (not bar_signatures and cur_t < total_sec + 0.01):
         if bar_num > max_bars and bar_num > len(bar_signatures):
             break
         n_num, n_den, b_bpm = bar_signatures.get(bar_num, (ts_num, ts_den, bpm))
@@ -392,7 +393,14 @@ def import_gp5(gp5_path: str | Path) -> BandScore:
     import guitarpro
 
     p = Path(gp5_path).resolve()
-    song = guitarpro.parse(str(p))
+    # Our GP5 writer uses UTF-8. Older scores often use PyGuitarPro's default CP1252.
+    try:
+        song = guitarpro.parse(str(p), encoding="utf-8")
+    except (UnicodeDecodeError, guitarpro.GPException) as exc:
+        # PyGuitarPro wraps decode errors inside tracks and measures.
+        if isinstance(exc, guitarpro.GPException) and not isinstance(exc.__cause__, UnicodeDecodeError):
+            raise
+        song = guitarpro.parse(str(p))
     bpm = float(song.tempo or 120.0)
     bar_sigs: dict[int, tuple[int, int, float]] = {}
     cur_bpm = bpm

@@ -566,6 +566,49 @@ def test_quality_gate_pass_and_fail_with_fix_list() -> None:
     assert "unexplained_non_diatonic" in cats
 
 
+def _make_gp_import_score() -> BandScore:
+    lead = TrackScore(
+        name="Lead",
+        role="lead_guitar",
+        midi_program=29,
+        notes=[NoteEvent(start_sec=0, end_sec=0.5, pitch=64, bar=1, beat_pos=0, duration_beats=1, string=1, fret=0)],
+    )
+    return BandScore(title="音楽", source_audio="test.wav", grid=_make_sample_grid(total_bars=2), tracks=[lead])
+
+
+def test_gp_roundtrip_preserves_trailing_rest_bar(tmp_path: Path) -> None:
+    from band_tab_ai.gp5_writer import write_band_gp5
+    from band_tab_ai.importer import import_external_score
+
+    score = _make_gp_import_score()
+    for ext, write in [("gp", write_band_gp), ("gp5", write_band_gp5)]:
+        imported = import_external_score(write(score, tmp_path / f"export.{ext}"))
+        assert imported.grid.total_bars == 2
+        assert imported.grid.bars[-1].end_sec == 4
+        assert [n.bar for n in imported.tracks[0].notes] == [1]
+
+
+def test_gp5_import_preserves_utf8_and_legacy_cp1252_text(tmp_path: Path) -> None:
+    import guitarpro
+    from band_tab_ai.gp5_writer import write_band_gp5
+    from band_tab_ai.importer import import_external_score
+
+    score = _make_gp_import_score()
+    export = write_band_gp5(score, tmp_path / "utf8.gp5")
+    assert import_external_score(export).title == score.title
+
+    # PyGuitarPro reports decoding errors differently for headers and tracks.
+    song = guitarpro.parse(str(export), encoding="utf-8")
+    path = tmp_path / "legacy.gp5"
+    for title, track_name in [("Café", "Lead"), ("Etude", "Mélodie")]:
+        song.title = title
+        song.tracks[0].name = track_name
+        guitarpro.write(song, str(path), encoding="cp1252")
+        imported = import_external_score(path)
+        assert imported.title == title
+        assert imported.tracks[0].name == track_name
+
+
 def test_universal_importer_midi_musicxml_and_gp7_with_biomechanical_fingering(tmp_path: Path) -> None:
     """Verify `import_external_score` cleanly imports .mid, .musicxml, and .gp and upgrades fingerings."""
     import pretty_midi
@@ -611,6 +654,7 @@ def test_universal_importer_midi_musicxml_and_gp7_with_biomechanical_fingering(t
     bs_xml = import_external_score(xml_path)
     assert bs_xml.title == "Astra Draft"
     assert bs_xml.grid.bpm == 132.0
+    assert bs_xml.grid.total_bars == 1
     assert [n.pitch for n in bs_xml.tracks[0].notes] == [64, 67, 69]
 
     # 3. Native .gp round-trip import (plus Vocal track verification!)
