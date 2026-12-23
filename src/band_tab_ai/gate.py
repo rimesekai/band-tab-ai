@@ -26,6 +26,7 @@ from .audition import run_audition
 from .fretboard import audit_track_biomechanics
 from .gp_writer import write_band_gp
 from .microscope import audit_band_score, validate_gp_file
+from .rhythm import review_location
 from .schema import BandScore, KeySegment
 
 
@@ -325,7 +326,7 @@ def run_quality_gate(
 
     # --- P1 Audio-Referenced Metrics (advisory by default; enforced when th.enforce_audio_heuristics=True) ---
     audition_rep = None
-    if wdir and ((wdir / "pan_stems").exists() or (wdir / "stems" / "guitar.wav").exists()):
+    if wdir and ((wdir / "pan_stems").is_dir() or (wdir / "stems").is_dir()):
         audition_rep = run_audition(
             score=score,
             work_dir=wdir,
@@ -333,6 +334,32 @@ def run_quality_gate(
             window_bars=4,
             lead_channel=lead_channel,
         )
+        for item in audition_rep["rhythm_audit"]:
+            f1 = item.get("onset_f1_pct")
+            if f1 is None:
+                continue
+            names = ", ".join(item["tracks"])
+            p1_metrics.append({
+                "id": f"rhythm_{Path(item['stem']).stem}_onset_f1_pct",
+                "enforced": th.enforce_audio_heuristics,
+                "passed": f1 >= th.min_onset_f1_pct,
+                "value": f1,
+                "threshold": f">= {th.min_onset_f1_pct}%",
+                "detail": f"{names}: {item['matched_attacks']} matched attacks, {len(item['differences'])} bars to review",
+            })
+            below_threshold = f1 < th.min_onset_f1_pct
+            if (below_threshold or item["recurring"]) and item["differences"]:
+                bar, beat = review_location(item)
+                detail = "check attack times and ties in audition_report.json"
+                if item["recurring"]:
+                    issue = item["recurring"][0]
+                    detail = (f"{issue['kind']} attack at sixteenth {issue['sixteenth']} "
+                              f"in {len(issue['bars'])} bars with the same written rhythm")
+                fix_list.append({
+                    "severity": "P1" if below_threshold and th.enforce_audio_heuristics else "INFO",
+                    "category": "rhythm", "bar": bar, "beat": beat,
+                    "detail": f"{names}: {detail}",
+                })
         # Lead CQT exact-pitch hit ratio from audit overlays (or audition mean cosine)
         cqt_hits = [v["hit_ratio_pct"] for v in audit_rep.get("lead_cqt_hits", {}).values() if v.get("note_count", 0) > 0]
         lead_cqt_val = round(float(np.mean(cqt_hits)), 1) if cqt_hits else audition_rep.get("mean_lead_exact_cqt_pct")

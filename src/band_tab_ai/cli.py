@@ -40,6 +40,7 @@ from .paths import (
     get_roformer_dir,
     get_yourmt3_ckpt,
 )
+from .rhythm import audit_rhythm, rhythm_reference
 from .schema import BandScore, KeySegment, NAMED_GUITAR_TUNINGS, save_json
 from .separate import DEFAULT_ROFORMER_MODEL, separate_song
 from .techniques import analyze_guitar_techniques_with_gemini
@@ -124,6 +125,9 @@ def inspect_song(
         lrc_path=lrc,
     )
     (work / "microscope_manifest.json").write_text(json.dumps(pack, indent=2, ensure_ascii=False), encoding="utf-8")
+    timing_path = work / "rhythm_reference.json"
+    timing_path.write_text(json.dumps(rhythm_reference(work, grid.bars), indent=2), encoding="utf-8")
+    console.print(f"  • Stem attacks and sounding sixteenths: {timing_path}")
 
     console.print(
         f"  • Pan RMS (L / C / R): [cyan]{pack['pan_info']['rms_L']} / {pack['pan_info']['rms_C']} / {pack['pan_info']['rms_R']}[/cyan] "
@@ -358,7 +362,7 @@ def quality_gate(
     mode: str = typer.Option("major", "--mode", help="Fallback scale mode: major or minor"),
     channel: str = typer.Option("auto", "--channel", "-c", help="Lead channel override: auto, center, hard_l, hard_r, mixed"),
     config: Optional[Path] = typer.Option(None, "--config", help="Optional JSON file overriding GateThresholds"),
-    strict_audio: bool = typer.Option(False, "--strict-audio", help="Also enforce heuristic CQT/slot P1 thresholds as hard blockers"),
+    strict_audio: bool = typer.Option(False, "--strict-audio", help="Enforce CQT, slot and per-stem onset thresholds"),
     warn_only: bool = typer.Option(False, "--warn-only", help="Exit 0 even on FAIL (useful while calibrating thresholds)"),
     as_json: bool = typer.Option(False, "--json", help="Print machine-readable JSON gate report"),
 ) -> None:
@@ -408,6 +412,30 @@ def quality_gate(
         raise typer.Exit(code=1)
 
 
+def _print_rhythm(results: list[dict]) -> None:
+    if not results:
+        return
+    table = Table(title="Rhythm by stem")
+    for label in ("Tracks", "Reference", "Onset F1", "Missing / extra attacks", "Review bars (first 8)"):
+        table.add_column(label)
+    for item in results:
+        names = ", ".join(item["tracks"])
+        if item.get("skipped"):
+            table.add_row(names, item["skipped"], "-", "-", "-")
+            continue
+        f1 = item["onset_f1_pct"]
+        missing = item["detected_attacks"] - item["matched_attacks"]
+        extra = item["score_attacks"] - item["matched_attacks"]
+        if item["recurring"]:
+            issue = item["recurring"][0]
+            bars = ", ".join(map(str, issue["bars"][:8]))
+            review = f"{issue['kind']} at sixteenth {issue['sixteenth']} in {bars}"
+        else:
+            review = ", ".join(str(d["bar"]) for d in item["differences"][:8])
+        table.add_row(names, item["stem"], f"{f1}%" if f1 is not None else "-", f"{missing} / {extra}", review)
+    console.print(table)
+
+
 @app.command("audition")
 def audition_score(
     band_score_json: Path = typer.Argument(..., exists=True, help="Path to structured band_score.json"),
@@ -444,6 +472,7 @@ def audition_score(
         return
 
     console.rule(f"[bold cyan]Agent Self-Audition & Spectral Residual Report ({report['lead_channel']})[/bold cyan]")
+    _print_rhythm(report["rhythm_audit"])
     if report["mean_lead_exact_cqt_pct"] is not None:
         console.print(f"  • Mean Lead Synth vs Bound Stem (Exact-Pitch CQT): [bold green]{report['mean_lead_exact_cqt_pct']}%[/bold green]")
     if report["mean_guitars_exact_cqt_pct"] is not None:
@@ -522,7 +551,9 @@ def audit_score(
         key_map=km_override,
         lead_channel=channel,
     )
+    report["rhythm_audit"] = audit_rhythm(bs, wdir, channel)
     (wdir / "audit_report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+    _print_rhythm(report["rhythm_audit"])
 
     jc = report["jrock_harmony_audit"]
     console.rule(f"[bold cyan]V0.8 J-Rock Quality Audit ({report['key']} | channel={report['lead_channel']})[/bold cyan]")

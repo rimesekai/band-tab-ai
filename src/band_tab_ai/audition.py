@@ -24,7 +24,8 @@ import numpy as np
 import soundfile as sf
 
 from .microscope import _cqt_semitone_36bpo, midi_to_name, resolve_lead_channel
-from .schema import BandScore, NoteEvent, TrackScore
+from .rhythm import audit_rhythm, review_location, sounding_notes
+from .schema import BandScore, BarMeta, NoteEvent, TrackScore
 
 
 def _midi_to_hz(midi_pitch: int) -> float:
@@ -163,14 +164,17 @@ def _synth_drum_hit(pitch: int, sr: int = 22050, velocity: int = 100) -> np.ndar
     return (np.sin(2.0 * np.pi * np.cumsum(f) / sr) * np.exp(-t * 11.0) * gain * 0.9).astype(np.float32)
 
 
-def synthesize_track(track: TrackScore, total_sec: float, sr: int = 22050) -> np.ndarray:
+def synthesize_track(
+    track: TrackScore, total_sec: float, sr: int = 22050, bars: list[BarMeta] | None = None,
+) -> np.ndarray:
     """Render a single TrackScore into a mono float32 waveform."""
     buf = np.zeros(int(round((total_sec + 1.5) * sr)), dtype=np.float32)
     if not track.notes:
         return buf
 
+    sorted_notes = sounding_notes(track, bars)
     if track.is_percussion:
-        for n in track.notes:
+        for n in sorted_notes:
             s0 = max(0, int(round(n.start_sec * sr)))
             hit = _synth_drum_hit(n.pitch, sr=sr, velocity=n.velocity)
             s1 = min(len(buf), s0 + len(hit))
@@ -181,7 +185,6 @@ def synthesize_track(track: TrackScore, total_sec: float, sr: int = 22050) -> np
     role = track.role
     overdrive = 2.0 if role == "lead_guitar" else (2.2 if role == "rhythm_guitar" else (1.2 if role == "bass" else 1.0))
 
-    sorted_notes = sorted(track.notes, key=lambda x: (x.start_sec, x.pitch))
     prev_hopo_end = -1.0
     for n in sorted_notes:
         s0 = max(0, int(round(n.start_sec * sr)))
@@ -258,7 +261,8 @@ def _bar_cqt_similarity(
     for bm in score.grid.bars:
         idx = np.where((times >= bm.start_sec) & (times < bm.end_sec))[0]
         if not len(idx):
-            results.append({"bar": bm.bar_num, "cosine": 0.0, "residual": 1.0, "orig_energy": 0.0})
+            results.append({"bar": bm.bar_num, "start_sec": bm.start_sec, "end_sec": bm.end_sec,
+                            "cosine": 0.0, "residual": 1.0, "orig_energy": 0.0})
             continue
         vo = C_orig[:, idx]
         vs = C_syn[:, idx]
@@ -474,6 +478,41 @@ def _compute_global_slot_metrics(
     }
 
 
+def _rhythm_clip(
+    result: dict, score: BandScore, work: Path, out: Path, render: np.ndarray,
+    sr: int, explicit_range: tuple[int, int] | None,
+) -> None:
+    """Write one isolated A/B clip per reference, independent of guitar CQT ranking."""
+    if not result["stem"] or not result["bars_checked"]:
+        return
+    bars = score.grid.bars
+    if explicit_range:
+        first, last = max(1, explicit_range[0]), min(len(bars), explicit_range[1])
+    elif result["differences"]:
+        first, _ = review_location(result)
+        last = min(len(bars), first + 1)
+    else:
+        return
+    if first > last:
+        return
+    t0, t1 = max(0, bars[first - 1].start_sec), bars[last - 1].end_sec
+    with sf.SoundFile(work / result["stem"]) as src:
+        if t0 >= src.frames / src.samplerate:
+            return
+        src.seek(max(0, round(t0 * src.samplerate)))
+        ref = src.read(round((t1 - t0) * src.samplerate), dtype="float32", always_2d=True).mean(axis=1)
+        if src.samplerate != sr:
+            ref = librosa.resample(ref, orig_sr=src.samplerate, target_sr=sr)
+    play = render[round(t0 * sr):round(t1 * sr)]
+    n = min(len(ref), len(play))
+    if n:
+        pair = np.column_stack((ref[:n], play[:n]))
+        pair *= 0.8 / np.maximum(1e-4, np.abs(pair).max(axis=0))
+        path = out / f"rhythm_{Path(result['stem']).stem}_B{first:03d}_{last:03d}.wav"
+        sf.write(path, pair, sr)
+        result["ab_stereo"] = str(path)
+
+
 def run_audition(
     score: BandScore,
     work_dir: str | Path,
@@ -495,22 +534,32 @@ def run_audition(
 
     total_sec = score.grid.bars[-1].end_sec if score.grid.bars else 10.0
 
-    # 1. Synthesize Lead, Guitars (Lead+Rhythm), and Full Band
-    lead_track = next((t for t in score.tracks if t.role == "lead_guitar"), None)
-    rhy_track = next((t for t in score.tracks if t.role == "rhythm_guitar"), None)
-
-    y_lead = synthesize_track(lead_track, total_sec, sr) if lead_track else np.zeros(int((total_sec + 1.5) * sr), dtype=np.float32)
-    y_rhy = synthesize_track(rhy_track, total_sec, sr) if rhy_track else np.zeros_like(y_lead)
-
-    y_guitars = y_lead * 0.95 + y_rhy * 0.70
+    # Render every part once. Keep simultaneous guitar parts even if their roles coincide.
+    rhythm = audit_rhythm(score, work, lead_channel)
+    y_lead = np.zeros(round((total_sec + 1.5) * sr), dtype=np.float32)
+    y_guitars = np.zeros_like(y_lead)
+    y_full = np.zeros_like(y_lead)
+    for result in rhythm:
+        group = np.zeros_like(y_lead)
+        for i in result["track_indices"]:
+            t = score.tracks[i]
+            audio = synthesize_track(t, total_sec, sr, score.grid.bars)
+            group += audio
+            if t.role == "lead_guitar":
+                y_lead += audio
+                y_guitars += audio * 0.95
+            elif t.role == "rhythm_guitar":
+                y_guitars += audio * 0.70
+            else:
+                wt = 0.75 if t.role == "bass" else (0.65 if t.is_percussion else 0.55)
+                y_full += audio * wt
+        _rhythm_clip(result, score, work, out, group, sr, explicit_range)
+    if np.max(np.abs(y_lead)) > 0.92:
+        y_lead *= 0.92 / float(np.max(np.abs(y_lead)))
     if np.max(np.abs(y_guitars)) > 0.92:
         y_guitars *= 0.92 / float(np.max(np.abs(y_guitars)))
 
-    y_full = y_guitars.copy()
-    for t in score.tracks:
-        if t.role not in ("lead_guitar", "rhythm_guitar"):
-            wt = 0.75 if t.role == "bass" else (0.65 if t.is_percussion else 0.55)
-            y_full += synthesize_track(t, total_sec, sr) * wt
+    y_full += y_guitars
     if np.max(np.abs(y_full)) > 0.92:
         y_full *= 0.92 / float(np.max(np.abs(y_full)))
 
@@ -544,12 +593,12 @@ def run_audition(
     orig_lead_ref: np.ndarray | None = None
     orig_guitar_ref: np.ndarray | None = None
 
-    if lead_ref_wav.exists():
+    if lead_ref_wav.exists() and any(t.role == "lead_guitar" for t in score.tracks):
         yc, src = sf.read(str(lead_ref_wav), always_2d=True)
         orig_lead_ref = librosa.resample(np.mean(yc, axis=1).astype(np.float32), orig_sr=src, target_sr=sr) if src != sr else np.mean(yc, axis=1).astype(np.float32)
         bar_lead_stats = _bar_cqt_similarity(orig_lead_ref, y_lead, sr, score, fmin_midi=40, fmax_midi=76)
 
-    if guitar_wav.exists():
+    if guitar_wav.exists() and any(t.role.endswith("_guitar") for t in score.tracks):
         yg, srg = sf.read(str(guitar_wav), always_2d=True)
         orig_guitar_ref = librosa.resample(np.mean(yg, axis=1).astype(np.float32), orig_sr=srg, target_sr=sr) if srg != sr else np.mean(yg, axis=1).astype(np.float32)
         bar_guitar_stats = _bar_cqt_similarity(orig_guitar_ref, y_guitars, sr, score, fmin_midi=40, fmax_midi=76)
@@ -690,6 +739,7 @@ def run_audition(
             bar_diagnostics = _compute_window_diagnostics(ref_audio, syn_audio, sr, score, top_windows)
 
     report = {
+        "rhythm_audit": rhythm,
         "lead_channel": eff_ch,
         "synth_files": {
             "lead": str(p_lead),

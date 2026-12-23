@@ -438,17 +438,19 @@ def write_band_gp(
                 s_ch = 15
         tracks_xml.append(_build_track_xml(t_idx, ts, p_ch, s_ch))
 
-    # Index notes per track & bar
-    track_bar_notes: list[dict[int, list[NoteEvent]]] = []
+    # Index notes by the same bar and tick used for tie destinations.
+    track_bar_notes: list[dict[int, dict[int, list[NoteEvent]]]] = []
     for ts in band_score.tracks:
-        by_b: dict[int, list[NoteEvent]] = defaultdict(list)
+        by_b: dict[int, dict[int, list[NoteEvent]]] = defaultdict(lambda: defaultdict(list))
         for n in ts.notes:
             if n.bar is not None and 1 <= n.bar <= total_bars:
-                by_b[n.bar].append(n)
+                tick = round((n.beat_pos or 0.0) * TICKS_PER_BEAT)
+                tick = max(0, min(bar_ticks_list[n.bar - 1] - 3, tick))
+                by_b[n.bar][tick].append(n)
         track_bar_notes.append(by_b)
 
-    # Track cross-bar tie incoming keys: (track_idx, next_bar_num) -> set[(string_or_0, pitch)]
-    incoming_bar_ties: dict[tuple[int, int], set[tuple[int, int]]] = defaultdict(set)
+    # A tie can continue at a beat within this bar or at the next downbeat.
+    incoming_ties: dict[tuple[int, int, int], set[tuple[int, int]]] = defaultdict(set)
 
     # Section labels by bar (UTF-8 Chinese/Japanese/English cleanly supported!)
     section_by_bar: dict[int, str] = {}
@@ -608,12 +610,7 @@ def write_band_gp(
             voice_id = next_voice_id
             next_voice_id += 1
 
-            bar_notes = track_bar_notes[t_idx].get(bar_num, [])
-            by_tick: dict[int, list[NoteEvent]] = defaultdict(list)
-            for n in bar_notes:
-                tk = int(round((n.beat_pos or 0.0) * TICKS_PER_BEAT))
-                tk = max(0, min(bar_ticks - 3, tk))
-                by_tick[tk].append(n)
+            by_tick = track_bar_notes[t_idx].get(bar_num, {})
 
             voice_beat_ids: list[int] = []
             if not by_tick:
@@ -622,9 +619,9 @@ def write_band_gp(
                 onset_ticks = sorted(by_tick.keys())
                 cursor = 0
                 pending_hopo_strings: set[int] = set()
-                in_ties = incoming_bar_ties.get((t_idx, bar_num), set())
 
                 for idx_s, tick in enumerate(onset_ticks):
+                    in_ties = incoming_ties.get((t_idx, bar_num, tick), set())
                     if tick > cursor:
                         voice_beat_ids.extend(emit_rest_beats(tick - cursor))
                         cursor = tick
@@ -663,16 +660,18 @@ def write_band_gp(
                                 used_strings.add(ev.string)
 
                             tie_key = (int(ev.string or 0), int(ev.pitch))
-                            cross_in = (tick == 0 and part_i == 0 and tie_key in in_ties)
-                            is_tie_dest = (part_i > 0) or cross_in
-
-                            cross_out = False
-                            if is_last_part and (tick + desired_ticks >= bar_ticks) and bar_num < total_bars:
+                            is_tie_dest = (part_i > 0) or tie_key in in_ties
+                            is_tie_orig = not is_last_part
+                            if is_last_part and tick + desired_ticks == next_tick:
                                 raw_end_ticks = tick + int(round((ev.duration_beats or 0.5) * TICKS_PER_BEAT))
-                                if ev.tie_to_next or raw_end_ticks > bar_ticks:
-                                    cross_out = True
-                                    incoming_bar_ties[(t_idx, bar_num + 1)].add(tie_key)
-                            is_tie_orig = (not is_last_part) or cross_out
+                                crosses_bar = next_tick == bar_ticks and raw_end_ticks > bar_ticks
+                                if crosses_bar or (ev.tie_to_next and raw_end_ticks == next_tick):
+                                    dest_bar, dest_tick = (bar_num + 1, 0) if next_tick == bar_ticks else (bar_num, next_tick)
+                                    candidates = track_bar_notes[t_idx].get(dest_bar, {}).get(dest_tick, [])
+                                    # Never tie through a rest or to a different string in a chord.
+                                    if any((int(n.string or 0), n.pitch) == tie_key for n in candidates):
+                                        is_tie_orig = True
+                                        incoming_ties[(t_idx, dest_bar, dest_tick)].add(tie_key)
 
                             is_hopo_dest = bool(
                                 part_i == 0
