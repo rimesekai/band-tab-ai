@@ -672,6 +672,30 @@ def test_lead_avoids_low_strings_and_vocal_sax_harmonica_export(tmp_path: Path) 
         assert "<Chromatic>0</Chromatic>" in xml_text
 
 
+def test_vocal_export_uses_an_instrument_type_guitar_pro_knows(tmp_path: Path) -> None:
+    """Guitar Pro 8 crashes on load when a track's InstrumentSet type is not one of its own names."""
+    import xml.etree.ElementTree as ET
+    import zipfile
+
+    grid = _make_sample_grid(bpm=120.0, total_bars=1)
+    vocals = [
+        TrackScore(
+            name=f"Vocal {prog}",
+            role="vocal",
+            midi_program=prog,
+            tuning=[],
+            notes=[NoteEvent(start_sec=0.0, end_sec=0.5, pitch=69, bar=1, beat_pos=0.0, duration_beats=1.0)],
+        )
+        for prog in (22, 65, 53)
+    ]
+    out_gp = tmp_path / "vocal_types.gp"
+    write_band_gp(BandScore(title="Vocal Types", artist="Test", source_audio="x.wav", grid=grid, tracks=vocals), out_gp)
+    with zipfile.ZipFile(out_gp) as zf:
+        root = ET.fromstring(zf.read("Content/score.gpif"))
+
+    assert [el.text for el in root.findall("./Tracks/Track/InstrumentSet/Type")] == ["voice"] * 3
+
+
 def test_caged_5box_prevents_midphrase_fret_spike() -> None:
     """Verify CAGED 5-box DP locks an octave/arpeggio lead phrase into one compact box with 0 rapid jumps >6f."""
     from band_tab_ai.fretboard import get_caged_boxes, solve_track_fingering

@@ -153,13 +153,14 @@ def _pitched_instrument_set_xml(role: str, midi_program: int = 0) -> str:
     elif role == "keyboard":
         name, itype = "Acoustic Piano", "acousticPiano"
     elif role == "vocal":
-        # Keep Type='vocals' so GP7/8 & TuxGuitar render concert pitch (no Eb sax transposition)
+        # Type='voice' renders at concert pitch (no Eb sax transposition). It must be one of Guitar Pro's own
+        # type names: Guitar Pro 8 creates no instrument for an unknown type and crashes when it loads the file.
         if midi_program == 22:
-            name, itype = "Harmonica", "vocals"
+            name, itype = "Harmonica", "voice"
         elif midi_program in (64, 65, 66, 67):
-            name, itype = "Alto Sax", "vocals"
+            name, itype = "Alto Sax", "voice"
         else:
-            name, itype = "Lead Vocals", "vocals"
+            name, itype = "Lead Vocals", "voice"
     else:
         name, itype = "Electric Guitar", "electricGuitar"
     return f"""<InstrumentSet>
